@@ -8,7 +8,7 @@ ID = {"search_id": str, "item_id": str}
 
 FEATS = [
     "pctr", "pctr_rank", "pctr_dev", "log_price", "price_rank",
-    "item_age_days", "n_items", "category", "location_id", "day",
+    "item_age_days", "n_items", "category", "location_id",
     "q_t_overlap", "q_t_jaccard", "title_missing", "title_hidden",
     "user_known", "user_history_present",
     "user_views_7d", "user_item_views_7d", "user_logcat_views_7d",

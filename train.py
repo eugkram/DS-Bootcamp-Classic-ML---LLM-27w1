@@ -8,8 +8,8 @@ PARAMS = {
     "label_gain": [0, 1, 2, 3],
     "eval_at": [10],
     "learning_rate": 0.05,
-    "num_leaves": 63,
-    "min_data_in_leaf": 100,
+    "num_leaves": 15,
+    "min_data_in_leaf": 300,
     "seed": 42,
     "deterministic": True,
     "num_threads": 4,
@@ -60,6 +60,5 @@ def main():
     model = lgb.train(PARAMS, make_ds(train_f), num_boost_round=final_rounds)
     model.save_model(args.model)
     print("модель сохранена:", args.model)
-
 if __name__ == "__main__":
     main()
