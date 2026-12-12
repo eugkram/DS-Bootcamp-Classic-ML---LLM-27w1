@@ -1,107 +1,65 @@
-import numpy as np
-import pandas as pd
 import lightgbm as lgb
-import re
+import features as F
+import argparse
 
-DISC = 1.0 / np.log2(np.arange(2, 12))  # позиции 1..10
-
-def ndcg_at_10(df, score_col):
-    total, n = 0.0, 0
-    for _, g in df.groupby("search_id", sort=False):
-        t = g["target"].to_numpy(dtype=float)
-        if t.max() <= 0:
-            continue
-        s = g[score_col].to_numpy(dtype=float)
-        ids = g["item_id"].to_numpy()
-        order = np.lexsort((ids, -s))
-        k = min(10, len(t))
-        dcg = (t[order][:k] * DISC[:k]).sum()
-        idcg = (np.sort(t)[::-1][:k] * DISC[:k]).sum()
-        total += dcg / idcg
-        n += 1
-    return total / n
-
-
-def tokens(s):
-    return set(re.findall(r"\w+", str(s).lower())) if pd.notna(s) else set()
-
-
-
-ID = {"search_id": str, "item_id": str}
-train = pd.read_csv("train.csv.gz", dtype=ID)
-test = pd.read_csv("test.csv.gz", dtype=ID)
-sample = pd.read_csv("sample_submission.csv", dtype=ID)
-
-def add_features(df):
-    df = df.copy()
-    g = df.groupby("search_id")
-
-    # относительные признаки внутри выдачи
-    df["pctr_rank"] = g["pctr"].rank(ascending=False, method="first")
-    df["pctr_dev"] = df["pctr"] - g["pctr"].transform("mean")
-    df["log_price"] = np.log1p(df["price"])
-    df["price_rank"] = g["log_price"].rank(pct=True)
-    df["n_items"] = g["item_id"].transform("size")
-
-    # совпадение запроса и заголовка
-    q = df["query"].map(tokens)
-    t = df["title"].map(tokens)
-    inter = np.array([len(a & b) for a, b in zip(q, t)])
-    union = np.array([len(a | b) for a, b in zip(q, t)])
-    df["q_t_overlap"] = inter
-    df["q_t_jaccard"] = np.where(union > 0, inter / np.maximum(union, 1), 0.0)
-    df["title_missing"] = df["title"].isna().astype(int)
-    df["title_hidden"] = df["title"].fillna("").str.contains(r"\[скрыто\]", regex=True).astype(int)
-
-    return df
-
-train_f = add_features(train).sort_values("search_id", kind="stable")
-test_f = add_features(test)
-
-FEATS = [
-    "pctr", "pctr_rank", "pctr_dev", "log_price", "price_rank",
-    "item_age_days", "n_items", "category", "location_id", "day",
-    "q_t_overlap", "q_t_jaccard", "title_missing", "title_hidden",
-    "user_known", "user_history_present",
-    "user_views_7d", "user_item_views_7d", "user_logcat_views_7d",
-    "user_logcat_view_share_7d", "user_item_hours_since_view",
-    "user_logcat_hours_since_view", "price_vs_user_logcat_median_7d",
-]
-
-groups = train_f.groupby("search_id", sort=False).size().to_numpy()
-params = {
+PARAMS = {
     "objective": "lambdarank",
-    "label_gain": list(range(32)),   # вес равен самому target: 0, 1, 3
+    "metric": "ndcg",
+    "label_gain": [0, 1, 2, 3],
     "eval_at": [10],
     "learning_rate": 0.05,
     "num_leaves": 63,
     "min_data_in_leaf": 100,
     "seed": 42,
+    "deterministic": True,
+    "num_threads": 4,
     "verbose": -1,
 }
-dtrain = lgb.Dataset(train_f[FEATS], train_f["target"].astype(int), group=groups)
-model = lgb.train(params, dtrain, num_boost_round=300)
-model.save_model("model.txt")
+def group_sizes(df):
+    # строки одной выдачи идут подряд, поэтому groupby без сортировки даёт правильные размеры
+    return df.groupby("search_id", sort=False).size().to_numpy()
 
-test_f["score"] = model.predict(test_f[FEATS])
-sub = sample[["search_id", "item_id"]].merge(
-    test_f[["search_id", "item_id", "score"]],
-    on=["search_id", "item_id"], how="left",
+def make_ds(df, ref=None):
+    return lgb.Dataset(
+        df[F.FEATS], df["target"].astype(int),
+        group=group_sizes(df), reference=ref)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", default=".", help="папка с train.csv.gz и др.")
+    parser.add_argument("--model", default="model.txt", help="куда сохранить модель")
+    args = parser.parse_args()
+
+    train, _, _ = F.load_raw(args.data_dir)
+    train_f = (
+        F.add_features(train)
+        .sort_values("search_id", kind="stable")
+        .reset_index(drop=True)
+    )
+
+    # 1. валидация по времени с ранней остановкой
+    cutoff = train_f["day"].quantile(0.8)
+    tr = train_f[train_f["day"] < cutoff].reset_index(drop=True)
+    va = train_f[train_f["day"] >= cutoff].reset_index(drop=True)
+
+    dtr = make_ds(tr)
+    dva = make_ds(va, ref=dtr)
+    m = lgb.train(
+    PARAMS, dtr, num_boost_round=2000, valid_sets=[dva],
+    callbacks=[lgb.early_stopping(100), lgb.log_evaluation(100)],
 )
-sub.to_csv("submission.csv", index=False)
-print("submission.csv создан, строк:", len(sub))
 
-cutoff = train_f["day"].quantile(0.8)
-tr = train_f[train_f["day"] < cutoff].sort_values("search_id", kind="stable")
-va = train_f[train_f["day"] >= cutoff].copy()
+    best = m.best_iteration or m.current_iteration()
+    va["score"] = m.predict(va[F.FEATS], num_iteration=best)
+    print("лучшее число итераций:", best)
+    print("валидация, модель:", round(F.ndcg_at_10(va, "score"), 6))
+    print("валидация, pctr:  ", round(F.ndcg_at_10(va, "pctr"), 6))
 
-g_tr = tr.groupby("search_id", sort=False).size().to_numpy()
-m = lgb.train(params, lgb.Dataset(tr[FEATS], tr["target"].astype(int), group=g_tr),
-              num_boost_round=300)
-va["score"] = m.predict(va[FEATS])
+# 2. финальное обучение на всём train с запасом итераций
+    final_rounds = max(int(best * 1.1), best + 50)
+    model = lgb.train(PARAMS, make_ds(train_f), num_boost_round=final_rounds)
+    model.save_model(args.model)
+    print("модель сохранена:", args.model)
 
-print("валидация, модель:", round(ndcg_at_10(va, "score"), 6))
-print("валидация, pctr:  ", round(ndcg_at_10(va, "pctr"), 6))
-
-print(train[["user_views_7d", "user_logcat_view_share_7d"]].describe().round(3))
-print(test[["user_views_7d", "user_logcat_view_share_7d"]].describe().round(3))
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,4 @@
 *.csv
 *.gz
 *Zone.Identifier*
+venv/
