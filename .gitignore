@@ -2,3 +2,4 @@
 *.gz
 *Zone.Identifier*
 venv/
+__pycache__
